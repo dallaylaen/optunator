@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""
+optunator - run an optuna hyperparameter study over an arbitrary shell command.
+
+Usage:
+    optunator [options] TEMPLATE WEIGHT [WEIGHT ...]
+
+TEMPLATE is a shell command containing the placeholder "%j", which is
+replaced with the suggested parameters encoded as a single JSON object.
+Use "%%" to produce a literal "%" character.
+
+Each WEIGHT argument describes one tunable parameter:
+
+    name=low:high         linear (uniform) float parameter
+    name=low:high:log     logarithmic float parameter
+    name=1:10             linear integer parameter (both bounds are integers)
+    name=1:10:log         logarithmic integer parameter
+
+The command must print exactly one floating-point number on stdout; this
+is used as the trial's score. A non-zero exit code, a timeout, or stdout
+that doesn't parse as a single float are all treated as a failed trial
+and penalized with a very bad score instead of crashing the study.
+
+Example:
+
+    optunator -n 50 -t 300 "./bench --alpha %j" alpha=0.0:1.0 beta=1:100:log
+"""
+
+import argparse
+import json
+import re
+import shlex
+import subprocess
+import sys
+
+try:
+    import optuna
+except ImportError:
+    sys.exit("error: the 'optuna' package is required (pip install optuna)")
+
+
+WEIGHT_RE = re.compile(r"^([^=]+)=([^:]+):([^:]+)(?::(log))?$")
+
+
+class Weight:
+    def __init__(self, name, low, high, log, is_int):
+        self.name = name
+        self.low = low
+        self.high = high
+        self.log = log
+        self.is_int = is_int
+
+    def suggest(self, trial):
+        if self.is_int:
+            return trial.suggest_int(self.name, self.low, self.high, log=self.log)
+        return trial.suggest_float(self.name, self.low, self.high, log=self.log)
+
+    def __repr__(self):
+        kind = "int" if self.is_int else "float"
+        scale = "log" if self.log else "linear"
+        return f"{self.name}[{kind},{scale}]={self.low}:{self.high}"
+
+
+def parse_weight(spec):
+    m = WEIGHT_RE.match(spec)
+    if not m:
+        raise argparse.ArgumentTypeError(
+            f"invalid weight spec {spec!r}; expected name=low:high[:log]"
+        )
+    name, low_s, high_s, log_flag = m.groups()
+    log = log_flag == "log"
+
+    def is_int_literal(s):
+        try:
+            int(s)
+            return True
+        except ValueError:
+            return False
+
+    is_int = is_int_literal(low_s) and is_int_literal(high_s)
+    if is_int:
+        low, high = int(low_s), int(high_s)
+    else:
+        low, high = float(low_s), float(high_s)
+
+    if low >= high:
+        raise argparse.ArgumentTypeError(
+            f"invalid weight spec {spec!r}: low must be < high"
+        )
+    if log and low <= 0:
+        raise argparse.ArgumentTypeError(
+            f"invalid weight spec {spec!r}: log-scale parameters must have low > 0"
+        )
+
+    return Weight(name, low, high, log, is_int)
+
+
+def substitute(template, params):
+    """Replace %j with the JSON-encoded params and %% with a literal %."""
+    out = []
+    i, n = 0, len(template)
+    while i < n:
+        c = template[i]
+        if c == "%" and i + 1 < n:
+            nxt = template[i + 1]
+            if nxt == "%":
+                out.append("%")
+                i += 2
+                continue
+            if nxt == "j":
+                out.append(shlex.quote(json.dumps(params)))
+                i += 2
+                continue
+            # Unknown escape: leave untouched for forward compatibility.
+            out.append(c)
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def parse_score(stdout):
+    """Parse a single float from the command's stdout, or raise ValueError."""
+    text = stdout.strip()
+    if not text:
+        raise ValueError("empty output")
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise ValueError(f"expected a single line of output, got {len(lines)}")
+    return float(lines[0].strip())
+
+
+def make_objective(args, weights):
+    worst = -args.penalty if args.direction == "maximize" else args.penalty
+
+    def objective(trial):
+        params = {w.name: w.suggest(trial) for w in weights}
+        command = substitute(args.template, params)
+
+        try:
+            proc = subprocess.run(
+                command,
+                shell=True,
+                executable=args.shell,
+                capture_output=True,
+                text=True,
+                timeout=args.command_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"[trial {trial.number}] TIMEOUT params={params}", file=sys.stderr)
+            return worst
+
+        if proc.returncode != 0:
+            print(
+                f"[trial {trial.number}] FAILED (exit {proc.returncode}) "
+                f"params={params} stderr={proc.stderr.strip()[:200]!r}",
+                file=sys.stderr,
+            )
+            return worst
+
+        try:
+            score = parse_score(proc.stdout)
+        except ValueError as e:
+            print(
+                f"[trial {trial.number}] BAD OUTPUT ({e}) params={params} "
+                f"stdout={proc.stdout.strip()[:200]!r}",
+                file=sys.stderr,
+            )
+            return worst
+
+        print(f"[trial {trial.number}] score={score} params={params}", file=sys.stderr)
+        return score
+
+    return objective
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="optunator",
+        description="Run an optuna study over a shell command template.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    parser.add_argument(
+        "template",
+        help='shell command template, with "%%j" as the JSON parameter placeholder',
+    )
+    parser.add_argument(
+        "weights",
+        nargs="+",
+        type=parse_weight,
+        metavar="WEIGHT",
+        help="parameter spec: name=low:high[:log]",
+    )
+    parser.add_argument(
+        "-n", "--n-trials", type=int, default=None,
+        help="number of trials to run (default: unlimited, bounded by -t)",
+    )
+    parser.add_argument(
+        "-t", "--timeout", type=float, default=None,
+        help="overall study timeout in seconds (default: unlimited)",
+    )
+    parser.add_argument(
+        "--command-timeout", type=float, default=None,
+        help="per-trial command timeout in seconds (default: unlimited)",
+    )
+    parser.add_argument(
+        "--direction", choices=["maximize", "minimize"], default="maximize",
+        help="optimization direction (default: maximize)",
+    )
+    parser.add_argument(
+        "--penalty", type=float, default=1e9,
+        help="magnitude of the penalty score for failed/timed-out trials "
+             "(default: 1e9)",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=None,
+        help="random seed for the sampler",
+    )
+    parser.add_argument(
+        "--shell", default=None,
+        help="shell executable to run the command with (default: system default)",
+    )
+    parser.add_argument(
+        "--study-name", default=None,
+        help="name for the optuna study",
+    )
+    parser.add_argument(
+        "-q", "--quiet", action="store_true",
+        help="suppress optuna's own logging output",
+    )
+    args = parser.parse_args(argv)
+
+    if args.n_trials is None and args.timeout is None:
+        parser.error("at least one of -n/--n-trials or -t/--timeout must be given")
+
+    if args.quiet:
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+    sampler = optuna.samplers.TPESampler(seed=args.seed)
+    study = optuna.create_study(
+        direction=args.direction,
+        sampler=sampler,
+        study_name=args.study_name,
+    )
+
+    objective = make_objective(args, args.weights)
+
+    try:
+        study.optimize(objective, n_trials=args.n_trials, timeout=args.timeout)
+    except KeyboardInterrupt:
+        print("\ninterrupted, reporting best trial found so far...", file=sys.stderr)
+
+    if not study.trials:
+        sys.exit("error: no trials were run")
+
+    try:
+        best = study.best_trial
+    except ValueError:
+        sys.exit("error: no trial completed successfully")
+
+    result = {
+        "value": best.value,
+        "params": best.params,
+        "trial": best.number,
+    }
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()
