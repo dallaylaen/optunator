@@ -68,6 +68,7 @@ and penalized with a very bad score instead of crashing the study:
 | `--penalty VALUE`              | magnitude of the penalty score for failed/timed-out trials (default `1e9`) |
 | `--seed SEED`                  | random seed for the sampler                                               |
 | `-w, --warmup N`               | initial random trials before the optimizer starts using its model (default: optuna's own default, currently `10`) |
+| `-W, --warmup-factor N`        | scale warmup by tunable parameter count: `warmup = ceil(N x num_params)` |
 | `--shell PATH`                 | shell executable to run the command with                                  |
 | `--study-name NAME`            | name for the optuna study                                                  |
 | `-q, --quiet`                  | suppress optuna's own logging output                                      |
@@ -83,6 +84,16 @@ Optuna's default is a fixed `10` regardless of how many parameters you
 have, which can be too little for searches with many parameters (e.g.
 20+); raising `--warmup` gives the model more data to work with before it
 starts exploiting.
+
+`-W`/`--warmup-factor` scales the warmup count by the number of *tunable*
+(non-fixed) parameters instead of a flat number: `warmup = ceil(factor x
+num_params)`. This is handy when the parameter count varies between runs
+(e.g. you add/remove a `WEIGHT`) and you don't want to recompute the
+warmup count by hand each time. Fixed parameters (`name=value`) don't
+count toward `num_params`, since they never need exploring.
+
+If both `-w` and `-W` are given, the larger of the two resulting counts is
+used.
 
 ### Parallel trials
 

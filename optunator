@@ -29,6 +29,7 @@ Example:
 
 import argparse
 import json
+import math
 import re
 import shlex
 import subprocess
@@ -278,7 +279,17 @@ def main(argv=None):
              "starts using what it's learned to guide suggestions, like a "
              "cache/service warmup period (default: optuna's own default, "
              "currently 10). Consider raising this for searches with many "
-             "parameters.",
+             "parameters. If -W/--warmup-factor is also given, the larger "
+             "of the two is used.",
+    )
+    parser.add_argument(
+        "-W", "--warmup-factor", type=float, default=None,
+        help="scale the warmup period by the number of tunable (non-fixed) "
+             "parameters instead of a flat count: warmup = ceil(FACTOR x "
+             "num_params). Useful for searches with many parameters, where "
+             "a flat warmup count may be too sparse for the optimizer to "
+             "learn from. If -w/--warmup is also given, the larger of the "
+             "two is used.",
     )
     parser.add_argument(
         "--shell", default=None,
@@ -302,12 +313,22 @@ def main(argv=None):
     if args.warmup is not None and args.warmup < 0:
         parser.error("-w/--warmup must be >= 0")
 
+    if args.warmup_factor is not None and args.warmup_factor < 0:
+        parser.error("-W/--warmup-factor must be >= 0")
+
     if args.quiet:
         optuna.logging.set_verbosity(optuna.logging.WARNING)
 
-    sampler_kwargs = {"seed": args.seed}
+    warmup_candidates = []
     if args.warmup is not None:
-        sampler_kwargs["n_startup_trials"] = args.warmup
+        warmup_candidates.append(args.warmup)
+    if args.warmup_factor is not None:
+        tunable_params = sum(1 for w in args.weights if w.fixed is None)
+        warmup_candidates.append(math.ceil(args.warmup_factor * tunable_params))
+
+    sampler_kwargs = {"seed": args.seed}
+    if warmup_candidates:
+        sampler_kwargs["n_startup_trials"] = max(warmup_candidates)
     sampler = optuna.samplers.TPESampler(**sampler_kwargs)
     study = optuna.create_study(
         direction=args.direction,
