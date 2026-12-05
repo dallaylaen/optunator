@@ -23,7 +23,7 @@ and penalized with a very bad score instead of crashing the study.
 
 Example:
 
-    optunator -n 50 -t 300 "./bench --alpha %j" alpha=0.0:1.0 beta=1:100:log
+    optunator -n 50 -t 5 "./bench --alpha %j" alpha=0.0:1.0 beta=1:100:log
 """
 
 import argparse
@@ -40,6 +40,16 @@ except ImportError:
 
 
 WEIGHT_RE = re.compile(r"^([^=]+)=([^:]+):([^:]+)(?::(log))?$")
+
+FAILURE_RATE_WARNING_THRESHOLD = 0.10  # warn if more than 10% of trials fail
+RED = "\033[31m"
+RESET = "\033[0m"
+
+
+def red(text):
+    if sys.stderr.isatty():
+        return f"{RED}{text}{RESET}"
+    return text
 
 
 class Weight:
@@ -131,10 +141,11 @@ def parse_score(stdout):
     return float(lines[0].strip())
 
 
-def make_objective(args, weights):
+def make_objective(args, weights, stats):
     worst = -args.penalty if args.direction == "maximize" else args.penalty
 
     def objective(trial):
+        stats["total"] += 1
         params = {w.name: w.suggest(trial) for w in weights}
         command = substitute(args.template, params)
 
@@ -145,13 +156,15 @@ def make_objective(args, weights):
                 executable=args.shell,
                 capture_output=True,
                 text=True,
-                timeout=args.command_timeout,
+                timeout=args.trial_timeout,
             )
         except subprocess.TimeoutExpired:
+            stats["failures"] += 1
             print(f"[trial {trial.number}] TIMEOUT params={params}", file=sys.stderr)
             return worst
 
         if proc.returncode != 0:
+            stats["failures"] += 1
             print(
                 f"[trial {trial.number}] FAILED (exit {proc.returncode}) "
                 f"params={params} stderr={proc.stderr.strip()[:200]!r}",
@@ -162,6 +175,7 @@ def make_objective(args, weights):
         try:
             score = parse_score(proc.stdout)
         except ValueError as e:
+            stats["failures"] += 1
             print(
                 f"[trial {trial.number}] BAD OUTPUT ({e}) params={params} "
                 f"stdout={proc.stdout.strip()[:200]!r}",
@@ -195,15 +209,15 @@ def main(argv=None):
     )
     parser.add_argument(
         "-n", "--n-trials", type=int, default=None,
-        help="number of trials to run (default: unlimited, bounded by -t)",
+        help="number of trials to run (default: unlimited, bounded by --study-timeout)",
     )
     parser.add_argument(
-        "-t", "--timeout", type=float, default=None,
-        help="overall study timeout in seconds (default: unlimited)",
-    )
-    parser.add_argument(
-        "--command-timeout", type=float, default=None,
+        "-t", "--trial-timeout", type=float, default=None,
         help="per-trial command timeout in seconds (default: unlimited)",
+    )
+    parser.add_argument(
+        "--study-timeout", type=float, default=None,
+        help="overall study timeout in seconds (default: unlimited)",
     )
     parser.add_argument(
         "--direction", choices=["maximize", "minimize"], default="maximize",
@@ -232,8 +246,10 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
-    if args.n_trials is None and args.timeout is None:
-        parser.error("at least one of -n/--n-trials or -t/--timeout must be given")
+    if args.n_trials is None and args.study_timeout is None:
+        parser.error(
+            "at least one of -n/--n-trials or --study-timeout must be given"
+        )
 
     if args.quiet:
         optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -245,15 +261,30 @@ def main(argv=None):
         study_name=args.study_name,
     )
 
-    objective = make_objective(args, args.weights)
+    stats = {"total": 0, "failures": 0}
+    objective = make_objective(args, args.weights, stats)
 
     try:
-        study.optimize(objective, n_trials=args.n_trials, timeout=args.timeout)
+        study.optimize(
+            objective, n_trials=args.n_trials, timeout=args.study_timeout
+        )
     except KeyboardInterrupt:
         print("\ninterrupted, reporting best trial found so far...", file=sys.stderr)
 
     if not study.trials:
         sys.exit("error: no trials were run")
+
+    if stats["total"] > 0:
+        failure_rate = stats["failures"] / stats["total"]
+        if failure_rate > FAILURE_RATE_WARNING_THRESHOLD:
+            print(
+                red(
+                    f"WARNING: {stats['failures']}/{stats['total']} trials "
+                    f"({failure_rate:.0%}) failed or timed out. The system "
+                    "under test may be fragile or inconsistent."
+                ),
+                file=sys.stderr,
+            )
 
     try:
         best = study.best_trial
