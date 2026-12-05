@@ -1,0 +1,98 @@
+# optunator
+
+Run an [optuna](https://optuna.org/) hyperparameter study over any shell
+command. `optunator` suggests parameter values, substitutes them into a
+command template, runs it, and feeds the command's output back into optuna
+as the trial's score.
+
+## Requirements
+
+- Python 3
+- `optuna` (`pip install optuna`)
+
+## Usage
+
+```
+optunator [options] TEMPLATE WEIGHT [WEIGHT ...]
+```
+
+### Template
+
+`TEMPLATE` is a shell command (run with `shell=True`, so pipes work) that
+contains a `%j` placeholder:
+
+- `%j` is replaced with the suggested parameters for that trial, encoded as
+  a single, shell-quoted JSON object.
+- `%%` produces a literal `%` character.
+
+```
+optunator -n 50 -t 5 "./bench --alpha %j" alpha=0.0:1.0 beta=1:100:log
+```
+
+### Weights
+
+Each `WEIGHT` argument describes one tunable parameter:
+
+| Spec              | Meaning                                            |
+|-------------------|-----------------------------------------------------|
+| `name=low:high`     | linear (uniform) float parameter                   |
+| `name=low:high:log` | logarithmic float parameter (`low` must be `> 0`)   |
+| `name=1:10`         | linear integer parameter (both bounds are integers) |
+| `name=1:10:log`     | logarithmic integer parameter                       |
+
+### Scoring
+
+The command must print **exactly one floating-point number** on stdout —
+this becomes the trial's score. Anything else is treated as a failed trial
+and penalized with a very bad score instead of crashing the study:
+
+- non-zero exit code
+- timeout (`-t`/`--trial-timeout`)
+- stdout that isn't a single parseable float
+
+### Options
+
+| Option                        | Description                                                                 |
+|--------------------------------|------------------------------------------------------------------------------|
+| `-n, --n-trials N`             | number of trials to run                                                    |
+| `-t, --trial-timeout SECONDS`  | per-trial command timeout                                                  |
+| `--study-timeout SECONDS`      | overall study time budget                                                  |
+| `--direction {maximize,minimize}` | optimization direction (default: `maximize`)                           |
+| `--penalty VALUE`              | magnitude of the penalty score for failed/timed-out trials (default `1e9`) |
+| `--seed SEED`                  | random seed for the sampler                                               |
+| `--shell PATH`                 | shell executable to run the command with                                  |
+| `--study-name NAME`            | name for the optuna study                                                  |
+| `-q, --quiet`                  | suppress optuna's own logging output                                      |
+
+At least one of `-n/--n-trials` or `--study-timeout` must be given.
+
+## Output
+
+Progress is reported to stderr as the study runs, one line per trial:
+
+```
+[trial 0] score=0.873 params={'alpha': 0.42, 'beta': 7.1}
+[trial 1] FAILED (exit 1) params={'alpha': 0.11, 'beta': 3.0} stderr='...'
+[trial 2] TIMEOUT params={'alpha': 0.95, 'beta': 42.0}
+```
+
+If more than 10% of trials failed or timed out, a warning is printed to
+stderr in red before the final result, flagging that the system under test
+may be fragile or inconsistent:
+
+```
+WARNING: 6/20 trials (30%) failed or timed out. The system under test may be fragile or inconsistent.
+```
+
+Finally, the best parameter set found is printed to stdout as JSON:
+
+```json
+{
+  "value": 0.9123,
+  "params": {
+    "alpha": 0.418,
+    "beta": 11.2
+  },
+  "trial": 17
+}
+```
