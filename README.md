@@ -39,6 +39,12 @@ Each `WEIGHT` argument describes one tunable parameter:
 | `name=low:high:log` | logarithmic float parameter (`low` must be `> 0`)   |
 | `name=1:10`         | linear integer parameter (both bounds are integers) |
 | `name=1:10:log`     | logarithmic integer parameter                       |
+| `name=value`        | fixed parameter, always set to this constant value  |
+
+Fixed parameters (`name=value`, no colon) still show up in the progress
+output and the final JSON result, but their value never changes between
+trials — useful for passing through constants or temporarily pinning a
+parameter without removing it from the command line.
 
 ### Scoring
 
@@ -61,11 +67,22 @@ and penalized with a very bad score instead of crashing the study:
 | `--direction {maximize,minimize}` | optimization direction (default: `maximize`)                           |
 | `--penalty VALUE`              | magnitude of the penalty score for failed/timed-out trials (default `1e9`) |
 | `--seed SEED`                  | random seed for the sampler                                               |
+| `-w, --warmup N`               | initial random trials before the optimizer starts using its model (default: optuna's own default, currently `10`) |
 | `--shell PATH`                 | shell executable to run the command with                                  |
 | `--study-name NAME`            | name for the optuna study                                                  |
 | `-q, --quiet`                  | suppress optuna's own logging output                                      |
 
 At least one of `-n/--n-trials` or `--study-timeout` must be given.
+
+### Warmup
+
+`-w`/`--warmup` controls how many trials are spent purely on random
+exploration before the optimizer (TPE) starts using what it's learned to
+guide its suggestions — think of it like a cache or service warmup period.
+Optuna's default is a fixed `10` regardless of how many parameters you
+have, which can be too little for searches with many parameters (e.g.
+20+); raising `--warmup` gives the model more data to work with before it
+starts exploiting.
 
 ### Parallel trials
 
