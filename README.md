@@ -57,6 +57,7 @@ and penalized with a very bad score instead of crashing the study:
 | `-n, --n-trials N`             | number of trials to run                                                    |
 | `-t, --trial-timeout SECONDS`  | per-trial command timeout                                                  |
 | `--study-timeout SECONDS`      | overall study time budget                                                  |
+| `-j, --jobs N`                 | run N trials in parallel; `-1` uses all CPU cores (default: `1`)           |
 | `--direction {maximize,minimize}` | optimization direction (default: `maximize`)                           |
 | `--penalty VALUE`              | magnitude of the penalty score for failed/timed-out trials (default `1e9`) |
 | `--seed SEED`                  | random seed for the sampler                                               |
@@ -65,6 +66,21 @@ and penalized with a very bad score instead of crashing the study:
 | `-q, --quiet`                  | suppress optuna's own logging output                                      |
 
 At least one of `-n/--n-trials` or `--study-timeout` must be given.
+
+### Parallel trials
+
+`-j`/`--jobs` runs multiple trials concurrently using optuna's thread-based
+`n_jobs` support. This works well here even though Python threads share a
+GIL, because each trial mostly just blocks waiting on an external
+subprocess rather than doing CPU work in Python — the GIL is released
+while waiting, so the underlying commands genuinely run in parallel.
+
+Caveats:
+
+- Progress lines from concurrent trials may interleave in stderr.
+- Per optuna's own documentation, Ctrl+C handling is less clean when
+  `--jobs` is greater than `1` — an interrupted trial's state may not be
+  properly recorded.
 
 ## Output
 

@@ -32,6 +32,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 
 try:
     import optuna
@@ -141,11 +142,12 @@ def parse_score(stdout):
     return float(lines[0].strip())
 
 
-def make_objective(args, weights, stats):
+def make_objective(args, weights, stats, stats_lock):
     worst = -args.penalty if args.direction == "maximize" else args.penalty
 
     def objective(trial):
-        stats["total"] += 1
+        with stats_lock:
+            stats["total"] += 1
         params = {w.name: w.suggest(trial) for w in weights}
         command = substitute(args.template, params)
 
@@ -159,12 +161,14 @@ def make_objective(args, weights, stats):
                 timeout=args.trial_timeout,
             )
         except subprocess.TimeoutExpired:
-            stats["failures"] += 1
+            with stats_lock:
+                stats["failures"] += 1
             print(f"[trial {trial.number}] TIMEOUT params={params}", file=sys.stderr)
             return worst
 
         if proc.returncode != 0:
-            stats["failures"] += 1
+            with stats_lock:
+                stats["failures"] += 1
             print(
                 f"[trial {trial.number}] FAILED (exit {proc.returncode}) "
                 f"params={params} stderr={proc.stderr.strip()[:200]!r}",
@@ -175,7 +179,8 @@ def make_objective(args, weights, stats):
         try:
             score = parse_score(proc.stdout)
         except ValueError as e:
-            stats["failures"] += 1
+            with stats_lock:
+                stats["failures"] += 1
             print(
                 f"[trial {trial.number}] BAD OUTPUT ({e}) params={params} "
                 f"stdout={proc.stdout.strip()[:200]!r}",
@@ -220,6 +225,13 @@ def main(argv=None):
         help="overall study timeout in seconds (default: unlimited)",
     )
     parser.add_argument(
+        "-j", "--jobs", type=int, default=1,
+        help="number of trials to run in parallel (threads); -1 uses all "
+             "CPU cores (default: 1). Safe here because each trial mostly "
+             "blocks on an external command rather than doing CPU work in "
+             "Python. Note: Ctrl+C handling is less clean when jobs > 1.",
+    )
+    parser.add_argument(
         "--direction", choices=["maximize", "minimize"], default="maximize",
         help="optimization direction (default: maximize)",
     )
@@ -262,11 +274,15 @@ def main(argv=None):
     )
 
     stats = {"total": 0, "failures": 0}
-    objective = make_objective(args, args.weights, stats)
+    stats_lock = threading.Lock()
+    objective = make_objective(args, args.weights, stats, stats_lock)
 
     try:
         study.optimize(
-            objective, n_trials=args.n_trials, timeout=args.study_timeout
+            objective,
+            n_trials=args.n_trials,
+            timeout=args.study_timeout,
+            n_jobs=args.jobs,
         )
     except KeyboardInterrupt:
         print("\ninterrupted, reporting best trial found so far...", file=sys.stderr)
@@ -280,7 +296,8 @@ def main(argv=None):
             print(
                 red(
                     f"WARNING: {stats['failures']}/{stats['total']} trials "
-                    "({failure_rate:.0%}) failed or timed out."
+                    f"({failure_rate:.0%}) failed or timed out. The system "
+                    "under test may be fragile or inconsistent."
                 ),
                 file=sys.stderr,
             )
