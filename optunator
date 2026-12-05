@@ -280,8 +280,7 @@ def main(argv=None):
             print(
                 red(
                     f"WARNING: {stats['failures']}/{stats['total']} trials "
-                    f"({failure_rate:.0%}) failed or timed out. The system "
-                    "under test may be fragile or inconsistent."
+                    "({failure_rate:.0%}) failed or timed out."
                 ),
                 file=sys.stderr,
             )
